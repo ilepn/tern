@@ -790,6 +790,9 @@ pub struct Terminal {
 	last_mouse_cell: Option<(u16, u16)>,
 	/// The button currently held, filled into a motion that carries none.
 	held_button:     Option<MouseButton>,
+	/// The program was last sent a drag or a multi-click of the left button, so
+	/// it may show a selection of its own ([`Terminal::may_select`]).
+	may_select:      bool,
 	/// The last focus state reported by the embedder; focus events are only
 	/// sent on a real transition.
 	focus:           Option<bool>,
@@ -1002,6 +1005,7 @@ impl Terminal {
 			status: None,
 			last_mouse_cell: None,
 			held_button: None,
+			may_select: false,
 			focus: None,
 			held_update: None,
 			predicted_at: None,
@@ -1053,6 +1057,7 @@ impl Terminal {
 			status,
 			last_mouse_cell: None,
 			held_button: None,
+			may_select: false,
 			focus: None,
 			held_update: None,
 			predicted_at: None,
@@ -1082,6 +1087,7 @@ impl Terminal {
 			status:              None,
 			last_mouse_cell:     None,
 			held_button:         None,
+			may_select:          false,
 			focus:               None,
 			held_update:         None,
 			predicted_at:        None,
@@ -1619,6 +1625,9 @@ impl Terminal {
 		let changed = self.last_mouse_cell != Some((event.col, event.row));
 		self.last_mouse_cell = Some((event.col, event.row));
 		self.update_held_button(event);
+		if event.action == crate::MouseAction::Press && event.button == Some(MouseButton::Left) {
+			self.may_select = false;
+		}
 		if tracking == crate::mouse::MouseTracking::Off {
 			return false;
 		}
@@ -1634,11 +1643,44 @@ impl Terminal {
 		}
 		match crate::mouse::encode_mouse(&event, tracking, encoding) {
 			Some(bytes) => {
+				self.may_select |= changed
+					&& event.action == crate::MouseAction::Motion
+					&& self.held_button == Some(MouseButton::Left);
 				self.write(&bytes);
 				true
 			},
 			None => false,
 		}
+	}
+
+	/// Whether the program may show a selection of its own: it was last sent a
+	/// drag or a multi-click ([`Terminal::multi_clicked`]) of the left button,
+	/// and was not asked to copy since.
+	#[must_use]
+	pub const fn may_select(&self) -> bool {
+		self.may_select
+	}
+
+	/// Notes that the press just reported was a double or triple click.
+	pub const fn multi_clicked(&mut self) {
+		self.may_select = true;
+	}
+
+	/// Asks the program to copy the selection it drew itself, by sending the
+	/// copy shortcut on as Super+C.
+	///
+	/// Only a program that tracks the mouse (so it may have such a selection)
+	/// and speaks the kitty keyboard protocol (so Super+C is a key to it, not
+	/// text) is asked, never a shell at its prompt. Returns whether it was;
+	/// whether it copied is not told. The host leaves out programs known to take
+	/// Super+C as something else: Neovim deletes its selection.
+	pub fn request_copy(&mut self) -> bool {
+		self.may_select = false;
+		!self.deferring_input()
+			&& !self.screen().at_prompt()
+			&& self.screen().mouse_reporting()
+			&& self.screen().key_flags() != 0
+			&& self.press(Key::Char('c'), Mods::SUPER)
 	}
 
 	/// Reports that the pointer left the text area at pixel position `x`,`y`.

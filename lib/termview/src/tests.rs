@@ -1557,6 +1557,44 @@ fn windows_right_click_copy_or_paste_mode_copies_and_clears_a_selection() {
 	assert!(actions.borrow().is_empty(), "a click the program takes must not paste");
 	assert_eq!(sent.lock().as_slice(), b"\x1b[<2;3;3M");
 
+	// After a drag, a program that gets drags and speaks the kitty keyboard
+	// protocol is asked to copy its selection instead, once; the next click is
+	// its again.
+	term.borrow_mut().screen_mut().feed(b"\x1b[?1002h\x1b[>1u");
+	let drag = |term: &RefCell<Terminal>| {
+		let event = |action, col| MouseEvent {
+			action,
+			button: Some(MouseButton::Left),
+			mods: Mods::EMPTY,
+			col,
+			row: 0,
+			x: 0,
+			y: 0,
+		};
+		let mut term = term.borrow_mut();
+		let _ = term.mouse(&event(MouseAction::Press, 0));
+		let _ = term.mouse(&event(MouseAction::Motion, 4));
+		let _ = term.mouse(&event(MouseAction::Release, 4));
+	};
+	drag(&term);
+	sent.lock().clear();
+	right_click(&mut doc, blank, false);
+	assert_eq!(sent.lock().as_slice(), b"\x1b[<2;3;3M", "the host did not allow asking");
+	doc.provide(root, TermPolicy { asks_copy: Some(Rc::new(|_, _| true)), ..TermPolicy::default() });
+	sent.lock().clear();
+	right_click(&mut doc, blank, false);
+	assert_eq!(sent.lock().as_slice(), b"\x1b[99;9u");
+	sent.lock().clear();
+	right_click(&mut doc, blank, false);
+	assert_eq!(sent.lock().as_slice(), b"\x1b[<2;3;3M");
+	assert!(actions.borrow().is_empty());
+	drag(&term);
+	assert!(term.borrow_mut().request_copy(), "Ctrl+C copied it");
+	sent.lock().clear();
+	right_click(&mut doc, blank, false);
+	assert_eq!(sent.lock().as_slice(), b"\x1b[<2;3;3M", "so a right-click may paste");
+	term.borrow_mut().screen_mut().feed(b"\x1b[<u");
+
 	// Shift+right-click opens the menu and keeps the selection.
 	actions.borrow_mut().clear();
 	select();

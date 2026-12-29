@@ -1194,9 +1194,11 @@ pub(super) struct KeyContext {
 pub(super) struct PaneKeys {
 	/// Plain `PageUp` and `PageDown` page its scrollback while a program runs,
 	/// while it sleeps, and in a lost host's text (`TermPolicy::pages`).
-	pub(super) pages: bool,
+	pub(super) pages:     bool,
+	/// A right-click may ask its program to copy (`TermPolicy::asks_copy`).
+	pub(super) asks_copy: bool,
 	/// What its starting agent is not ready for (`TermPolicy::holds`).
-	pub(super) hold:  super::composer::Hold,
+	pub(super) hold:      super::composer::Hold,
 }
 
 impl KeyContext {
@@ -1353,8 +1355,10 @@ pub(super) fn publish(app: &mut Tern) {
 					.zip(app.stage.surfaces(id))
 					.is_some_and(|(term, views)| views.pages(&app.ui, term))
 		});
+		let asks_copy = app.session.settings.right_click == crate::settings::RightClick::CopyOrPaste
+			&& app.session.pane(id).is_some_and(asks_copy);
 		let hold = super::composer::hold(app, id);
-		panes.insert(id, PaneKeys { pages, hold });
+		panes.insert(id, PaneKeys { pages, asks_copy, hold });
 	}
 	let settings = &app.session.settings;
 	let context = KeyContext {
@@ -2170,29 +2174,16 @@ pub(super) fn copy_or_forward(app: &mut Tern, id: u64) -> bool {
 	if super::composer::focused_grid(app) != Some(id) {
 		return false;
 	}
-	let Some(pane) = app
-		.session
+	app.session
 		.pane_mut(id)
-		.filter(|p| p.alive() && !p.hibernated)
-	else {
-		return false;
-	};
-	let Some(term) = pane.term.as_ref() else {
-		return false;
-	};
-	let screen = term.screen();
-	if screen.at_prompt()
-		|| !screen.mouse_reporting()
-		|| screen.key_flags() == 0
-		|| term.deferring_input()
-		|| crate::program::Program::blocks_copy_forwarding(pane)
-	{
-		return false;
-	}
-	pane
-		.term
-		.as_mut()
-		.is_some_and(|term| term.press(stencil_term::Key::Char('c'), stencil_term::Mods::SUPER))
+		.filter(|p| asks_copy(p))
+		.and_then(|p| p.term.as_mut())
+		.is_some_and(stencil_term::Terminal::request_copy)
+}
+
+/// Whether `pane`'s program may be asked to copy its own selection.
+fn asks_copy(pane: &crate::session::Pane) -> bool {
+	pane.alive() && !pane.hibernated && !crate::program::Program::blocks_copy_forwarding(pane)
 }
 
 /// Copies pane `id`'s selection; the grid flashes it and raises its
@@ -3445,6 +3436,7 @@ mod tests {
 		let settings = crate::settings::Settings {
 			shell: String::from("/bin/sh"),
 			swap_ctrl_cmd: true,
+			right_click: crate::settings::RightClick::CopyOrPaste,
 			..Default::default()
 		};
 		let keyboard = settings.keyboard();
@@ -3461,6 +3453,10 @@ mod tests {
 			'c',
 			Held { ctrl: true, shift: true, ..Held::default() }.modifiers(keyboard.keymap()),
 		);
+		let right_click_asks = |app: &mut Tern| {
+			publish(app);
+			KeyContext::current(&app.ui).unwrap().pane(id).asks_copy
+		};
 		let set_program = |app: &mut Tern, line: Option<&str>, output: &[u8]| {
 			let pane = app.session.pane_mut(id).unwrap();
 			pane.commands.running = line.map(|line| crate::session::Running {
@@ -3505,6 +3501,7 @@ mod tests {
 			set_program(&mut app, Some(line), b"");
 			type_key(&mut app, &shortcut);
 			assert_eq!(written.lock().as_slice(), b"\x1b[99;9u", "{line} must receive Super+C");
+			assert!(right_click_asks(&mut app), "{line} may be asked by a right-click");
 		}
 
 		for line in [
@@ -3520,6 +3517,7 @@ mod tests {
 			set_program(&mut app, Some(line), b"\x1b[?1049l\x1b[?1049h\x1b[?1002h\x1b[=1u");
 			type_key(&mut app, &shortcut);
 			assert!(written.lock().is_empty(), "{line} must not receive Super+C");
+			assert!(!right_click_asks(&mut app), "nor by a right-click");
 		}
 		set_program(&mut app, Some("pi"), b"\x1b[?1002l");
 		type_key(&mut app, &shortcut);

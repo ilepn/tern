@@ -137,6 +137,16 @@ pub enum Landing {
 	Over,
 }
 
+/// Where a block asked for now goes once another host answered
+/// ([`Session::spot`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Spot {
+	landing: Landing,
+	space:   u64,
+	/// The focused pane, which [`Landing::Edge`] and [`Landing::Over`] go by.
+	focus:   Option<u64>,
+}
+
 impl Landing {
 	/// Whether it is a tab of its own.
 	pub const fn is_tab(self) -> bool {
@@ -374,8 +384,9 @@ pub struct Nav {
 	/// lands instead: the New tab button and its block strip run a command
 	/// with it set (`view::addstrip::open_block`), for a tab of its own after
 	/// the last, a pane's side the block was dropped on or the sheet of a
-	/// Workplane it was dropped on. Blocks that open later (after a dialog
-	/// or a host's answer) still open beside.
+	/// Workplane it was dropped on. A board or notebook that waits for its
+	/// host's answer takes it along ([`Session::spot`]); blocks that open
+	/// after a dialog still open beside.
 	pub landing:  Landing,
 	/// The chooser block whose choice is opening: the next block placed
 	/// while it has focus takes its place ([`Self::take_choice`]).
@@ -2419,6 +2430,40 @@ impl Session {
 		let id = self.id_on(hosts::host_of(space));
 		self.add_tab(id, space, pane);
 		self.touch();
+	}
+
+	/// Where a block opened now would go, for one that opens later
+	/// ([`Self::open_at`]).
+	pub fn spot(&self) -> Spot {
+		Spot { landing: self.nav.landing, space: self.space, focus: self.focus_id() }
+	}
+
+	/// Opens a block with `open` where `spot` says, whatever shows by now.
+	/// Beside the focused pane means the one focused now, and so does a place
+	/// by a pane that went; in a session that went, a tab of its own opens in
+	/// the current one.
+	pub fn open_at<R>(&mut self, spot: Spot, open: impl FnOnce(&mut Self) -> R) -> R {
+		self.nav.landing = match spot.landing {
+			Landing::Beside => Landing::Beside,
+			Landing::Tab | Landing::Before(_) => {
+				if spot.space != self.space {
+					self.switch_space(spot.space);
+				}
+				spot.landing
+			},
+			Landing::Edge(_) | Landing::Over => {
+				match spot.focus.filter(|&pane| self.pane(pane).is_some()) {
+					Some(pane) => {
+						self.focus(pane);
+						spot.landing
+					},
+					None => Landing::Beside,
+				}
+			},
+		};
+		let opened = open(self);
+		self.nav.landing = Landing::Beside;
+		opened
 	}
 
 	/// Adds tab `id` to space `space` with pane `pane` alone in it, right

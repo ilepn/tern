@@ -1003,7 +1003,9 @@ pub fn mount(app: &mut Tern) {
 		true
 	});
 	super::sidebar::mount_rail_grip(ui, bar);
-	let add = super::addstrip::mount(ui, super::addstrip::Place::Bar, add_btn, add_icon, blocks);
+	let add = super::addstrip::mount(ui, super::addstrip::Place::Bar, add_btn, add_icon, blocks, &[
+		add_btn, blocks,
+	]);
 	panedrag::attach_space(ui, add_btn, None);
 	panedrag::attach_empty(ui, bar, move |doc, ev, _| {
 		let on = ev.target;

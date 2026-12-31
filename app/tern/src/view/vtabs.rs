@@ -90,6 +90,7 @@ use tern_icons::Icon;
 
 use super::{
 	Tern,
+	addstrip::Place,
 	deck::Deck,
 	panedrag,
 	reactive::{self, Change, Phase, Reaction},
@@ -924,6 +925,9 @@ fn sync(app: &mut Tern) {
 		super::keys::refresh_editor_keys(app);
 	}
 	if !vertical {
+		if was_vertical {
+			tabgap::close(app);
+		}
 		return;
 	}
 	let input = app.vtabs.field.expect("mounted tab filter").input;
@@ -974,21 +978,17 @@ fn sync(app: &mut Tern) {
 	let held_tab = held.and_then(|node| tabrow::id(&app.ui, node));
 	// Geometry reads are for motion, not for deciding what to patch. No
 	// synchronous layout on a title, focus or output update in place.
-	let moving = was_vertical
-		&& (tabgap::moves(app)
-			|| !mounted(&app.ui, list)
-				.map(|(key, h)| (key, h.collapsed(&app.ui), group_rows(&app.ui, h).count()))
-				.eq(groups.iter().map(|g| (&g.key, g.folded, g.rows.len())))
-			|| !rows(app)
-				.map(|(id, _)| id)
-				.eq(groups.iter().flat_map(|g| g.rows.iter().map(|r| r.tab)))
-			|| app
-				.ui
-				.children(list)
-				.iter()
-				.filter(|&&n| !app.ui.has_class(n, "tn-vt-add"))
-				.count()
-				!= heads.len() + groups.len() + usize::from(empty.is_some()));
+	let changed = !was_vertical
+		|| !mounted(&app.ui, list)
+			.map(|(key, h)| (key, h.collapsed(&app.ui), group_rows(&app.ui, h).count()))
+			.eq(groups.iter().map(|g| (&g.key, g.folded, g.rows.len())))
+		|| !rows(app)
+			.map(|(id, _)| id)
+			.eq(groups.iter().flat_map(|g| g.rows.iter().map(|r| r.tab)))
+		// The New tab buttons' holder is the one more.
+		|| app.ui.children(list).len()
+			!= heads.len() + groups.len() + usize::from(empty.is_some()) + 1;
+	let moving = was_vertical && (changed || tabgap::moves(app));
 	let was = moving.then(|| {
 		// Where each part shows, off its place where a drag that just
 		// dropped left it ([`tabdrag::shift`]).
@@ -1002,11 +1002,15 @@ fn sync(app: &mut Tern) {
 		lift(app, &groups, &was);
 		was
 	});
-	if moving || !was_vertical {
-		tabgap::park(app);
+	if changed {
+		tabgap::changed(app);
 	}
-	render(&mut app.ui, list, &heads, &groups, empty.as_deref());
-	tabgap::home(app);
+	let gone: Vec<NodeId> = mounted(&app.ui, list)
+		.filter(|(key, _)| !groups.iter().any(|g| g.key == **key))
+		.map(|(_, h)| h.items)
+		.collect();
+	let slots = tabgap::slots(app, &gone);
+	render(&mut app.ui, list, &heads, &groups, empty.as_deref(), slots);
 	let items = list_items(&app.ui, list);
 	let active_row = active
 		.and_then(|id| row(app, id))
@@ -1020,11 +1024,16 @@ fn sync(app: &mut Tern) {
 		})
 		.or(active_row)
 		.or_else(|| items.first().copied());
-	for node in items {
+	for node in tabgap::shown(app)
+		.map(|(_, add)| app.ui.children(add)[0])
+		.filter(|n| !items.contains(n))
+		.into_iter()
+		.chain(items)
+	{
 		app.ui
 			.patch_attr(node, "tabindex", if Some(node) == cursor { "0" } else { "-1" });
 	}
-	if held.is_some()
+	if held.is_some_and(|f| !tabgap::holds(app, f))
 		&& held != cursor
 		&& let Some(to) = cursor
 	{
@@ -1131,13 +1140,28 @@ enum ListKey {
 	Empty,
 }
 
+/// What stands among the groups' rows: the tabs, and the New tab buttons
+/// under and between them.
+#[derive(PartialEq, Eq, Hash)]
+enum RowKey {
+	Tab(u64),
+	Add(Place),
+}
+
 enum Entry<'a> {
 	Host(&'a Head),
 	Group(&'a Group),
 	Empty(&'a str),
 }
 
-fn render(ui: &mut Document, list: NodeId, heads: &[Head], groups: &[Group], empty: Option<&str>) {
+fn render(
+	ui: &mut Document,
+	list: NodeId,
+	heads: &[Head],
+	groups: &[Group],
+	empty: Option<&str>,
+	slots: tabgap::Slots,
+) {
 	// A connecting or failed host has a heading even with no sessions.
 	let mut entries = Vec::with_capacity(groups.len() + heads.len() + usize::from(empty.is_some()));
 	let mut next = 0;
@@ -1179,18 +1203,47 @@ fn render(ui: &mut Document, list: NodeId, heads: &[Head], groups: &[Group], emp
 		.zip(groups)
 		.map(|((_, h), group)| (h.items, group))
 		.collect::<Vec<_>>();
-	let tabs = destinations
-		.into_iter()
-		.flat_map(|(items, group)| group.rows.iter().map(move |row| (items, row.tab, row)));
+	let (mut rows, mut waiting) = (Vec::new(), vec![Place::List, Place::Gap]);
+	let mut add = |rows: &mut Vec<_>, items, at| {
+		waiting.retain(|&w| w != at);
+		rows.push((items, RowKey::Add(at), None));
+	};
+	for (items, group) in destinations {
+		for row in &group.rows {
+			if slots.before == Some(row.tab) {
+				add(&mut rows, items, Place::Gap);
+			}
+			rows.push((items, RowKey::Tab(row.tab), Some(row)));
+		}
+		if slots.home.is_some() && slots.home == group.key.session() {
+			add(&mut rows, items, Place::List);
+		}
+	}
+	for at in waiting {
+		rows.push((slots.hold, RowKey::Add(at), None));
+	}
 	ui.reconcile_children(
 		list,
-		tabs,
-		|doc, parent, &tab, row| {
-			let root = tabrow::mount(doc, parent, tab, List::Vertical);
-			patch_row(doc, root, row);
-			root
+		rows,
+		|doc, parent, key, row| match (key, row) {
+			(&RowKey::Add(at), _) => {
+				let root = slots.node(at);
+				doc.append(parent, root);
+				root
+			},
+			(&RowKey::Tab(tab), row) => {
+				let root = tabrow::mount(doc, parent, tab, List::Vertical);
+				if let Some(row) = row {
+					patch_row(doc, root, row);
+				}
+				root
+			},
 		},
-		|doc, root, _, row| patch_row(doc, root, row),
+		|doc, root, _, row| {
+			if let Some(row) = row {
+				patch_row(doc, root, row);
+			}
+		},
 	);
 }
 
@@ -1355,13 +1408,8 @@ fn list_items(ui: &Document, list: NodeId) -> Vec<NodeId> {
 			out.push(n);
 			continue;
 		}
-		// The + between two rows is the pointer's; the one under them goes
-		// with its group.
-		if ui.has_class(n, "tn-vt-add")
-			&& (ui.has_class(n, "away")
-				|| ui.has_class(n, "between")
-				|| ui.parent(n).is_some_and(|g| ui.has_class(g, "collapsed")))
-		{
+		// The + between two rows is the pointer's.
+		if ui.has_class(n, "between") || ui.has_class(n, "tn-vt-hold") {
 			continue;
 		}
 		// A folded group's rows are not shown.
@@ -1668,8 +1716,11 @@ pub(in crate::view) mod tests {
 			state: HostState::Connected,
 			local: true,
 		};
+		let list = app.vtabs.list;
+		let gone: Vec<NodeId> = mounted(&app.ui, list).map(|(_, h)| h.items).collect();
+		let slots = tabgap::slots(&mut app, &gone);
 		let ui = &mut app.ui;
-		render(ui, app.vtabs.list, &[head], &[], None);
+		render(ui, list, &[head], &[], None, slots);
 		let name = ui.query_all(".tn-vt-host-name .nm").expect("parses")[0];
 		let label = ui.query_all(".tn-vt-host-st").expect("parses")[0];
 		let slot = ui.parent(label).expect("local label slot");

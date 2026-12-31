@@ -49,11 +49,6 @@ const HOVER_MS: f64 = 600.0;
 /// stays hovered (the strip is its aim target).
 const LEAVE_MS: f64 = 250.0;
 
-/// How long after resting the pointer opened a side strip a click still
-/// opens a new tab (ms): it was on its way to +, whose whole row the icons
-/// just took.
-const FRESH_MS: f64 = 350.0;
-
 /// Blocks shared with the chooser. After the terminal both offer the agent
 /// agent blocks run.
 pub const BLOCKS: [(&str, Command); 11] = [
@@ -129,6 +124,14 @@ struct Agent {
 	command: String,
 }
 
+/// The agents beside `shown`, the one the strip opens.
+fn others(agents: Vec<Agent>, shown: Option<&Agent>) -> Vec<Agent> {
+	agents
+		.into_iter()
+		.filter(|agent| shown.is_none_or(|shown| shown.command != agent.command))
+		.collect()
+}
+
 /// The agents that can start now.
 fn agents(app: &Tern) -> Vec<Agent> {
 	#[cfg(desktop)]
@@ -175,7 +178,7 @@ fn preferred(app: &Tern) -> Option<Agent> {
 }
 
 /// Where a New tab button is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
 	/// In the tab bar.
 	Bar,
@@ -236,10 +239,10 @@ pub struct AddStrip {
 	hovered: bool,
 	/// A held press opened it: the release's click opens no tab.
 	held:    bool,
-	/// It opened under the pointer less than [`FRESH_MS`] ago.
-	fresh:   bool,
 	/// The pointer is over + or the strip.
 	over:    bool,
+	/// The agents' menu hangs from it: it waits for a choice.
+	menu:    bool,
 	/// The New tab button.
 	button:  Option<NodeId>,
 	/// Its icon: + while the strip is folded, [`LEAD`]'s while it is out.
@@ -253,13 +256,14 @@ pub struct AddStrip {
 
 /// Fills `strip` with the blocks' icons but [`LEAD`]'s and wires New tab
 /// button `button` at `at`, whose icon is `icon` ([`click`] stays its click
-/// handler).
+/// handler). The pointer is over both while it is over one of `hover`.
 pub fn mount(
 	ui: &mut Document,
 	at: Place,
 	button: NodeId,
 	icon: IconHandle,
 	strip: NodeId,
+	hover: &[NodeId],
 ) -> AddStrip {
 	let mut agent = None;
 	for (i, (key, block)) in icons().enumerate() {
@@ -287,7 +291,7 @@ pub fn mount(
 				on:click={move |doc, ev| {
 					let button = ev.current;
 					super::defer(doc, move |app| match block {
-						Block::Agents if !app.tabbar.add[at].fresh => list_agents(app, at, button),
+						Block::Agents => list_agents(app, at, button),
 						_ => choose(app, at, block),
 					});
 				}}/>
@@ -317,6 +321,8 @@ pub fn mount(
 	}
 	for node in [button, strip] {
 		ui.on_event(node, EventKind::KeyDown, move |doc, ev| key(doc, at, button, strip, ev));
+	}
+	for &node in hover {
 		ui.on_event(node, EventKind::PointerEnter, move |doc, _| {
 			super::defer_tracked(doc, move |app| enter(app, at));
 		});
@@ -345,6 +351,11 @@ pub fn open_at(app: &Tern, at: Place) -> bool {
 	app.tabbar.add[at].open
 }
 
+/// The strip at `at`.
+pub fn strip(app: &Tern, at: Place) -> Option<NodeId> {
+	app.tabbar.add[at].strip
+}
+
 /// A block's tooltip: its name, with its command's keys when it has some.
 fn title(name: &str, command: Command) -> String {
 	let keys = command.shortcut();
@@ -359,6 +370,9 @@ fn title(name: &str, command: Command) -> String {
 /// [`LEAD`]'s icon, which it opens in a tab of its own.
 pub fn click(app: &mut Tern, at: Place) {
 	if std::mem::take(&mut app.tabbar.add[at].held) {
+		return;
+	}
+	if at == Place::Gap && tabgap::taken(app) {
 		return;
 	}
 	if app.tabbar.add[at].open {
@@ -447,17 +461,21 @@ fn leave(app: &mut Tern, at: Place) {
 	app.ui.debounce(button, LEAVE_MS, move |doc| {
 		super::defer_tracked(doc, move |app| {
 			let add = &app.tabbar.add[at];
-			if !add.open || !add.hovered || add.over {
-				return;
-			}
-			// The agents' menu hangs from the strip: it waits for a choice.
-			if menus::is_open(app) {
-				leave(app, at);
-			} else {
+			if add.open && add.hovered && !add.over && !add.menu {
 				close(app, at);
 			}
 		});
 	});
+}
+
+/// The open menu closed: a strip it hung from folds as when the pointer
+/// leaves it, unless the pointer is back.
+pub fn menu_closed(app: &mut Tern) {
+	for at in Place::ALL {
+		if std::mem::take(&mut app.tabbar.add[at].menu) && !app.tabbar.add[at].over {
+			leave(app, at);
+		}
+	}
 }
 
 /// Cancels the pending hold or hover timer.
@@ -496,7 +514,8 @@ fn open(app: &mut Tern, at: Place, hovered: bool) {
 	let (Some(button), Some(icon), Some(strip)) = (add.button, add.icon, add.strip) else {
 		return;
 	};
-	let (agent, several) = (preferred(app), agents(app).len() > 1);
+	let agent = preferred(app);
+	let several = !others(agents(app), agent.as_ref()).is_empty();
 	if let (Some(agent), Some((button, glyph))) = (&agent, app.tabbar.add[at].agent) {
 		glyph.show(&mut app.ui, agent.icon);
 		app.ui.set_attr(button, "aria-label", agent.name.clone());
@@ -531,11 +550,7 @@ fn open(app: &mut Tern, at: Place, hovered: bool) {
 		app.edited();
 	}
 	if at != Place::Bar {
-		tabgap::spread(app, at, strip);
-		app.tabbar.add[at].fresh = hovered;
-		app.ui.debounce(strip, FRESH_MS, move |doc| {
-			super::defer_tracked(doc, move |app| app.tabbar.add[at].fresh = false);
-		});
+		tabgap::spread(app, at);
 	}
 }
 
@@ -565,7 +580,7 @@ pub fn close(app: &mut Tern, at: Place) {
 	let add = &mut app.tabbar.add[at];
 	add.open = false;
 	add.hovered = false;
-	add.fresh = false;
+	add.menu = false;
 	if had_focus && at != Place::Gap {
 		app.ui.focus(button);
 	}
@@ -613,13 +628,7 @@ fn key(doc: &mut Document, at: Place, button: NodeId, strip: NodeId, ev: &mut Ev
 }
 
 /// A block's icon chosen: the strip folds and the block opens in a new tab.
-/// A click meant for + opens what + does ([`FRESH_MS`]).
 fn choose(app: &mut Tern, at: Place, block: Block) {
-	let block = if app.tabbar.add[at].fresh {
-		Block::Command(Command::NewTab)
-	} else {
-		block
-	};
 	let landing = at.landing(app);
 	settle(app, at);
 	open_block(app, block, landing);
@@ -640,10 +649,10 @@ fn settle(app: &mut Tern, at: Place) {
 	close(app, at);
 }
 
-/// ▾ beside the agent: the agents Tern found, each opening in a tab where
+/// ▾ beside the agent: the other agents Tern found, each opening in a tab where
 /// the strip's blocks do; which one agent blocks run stays as it is.
 fn list_agents(app: &mut Tern, at: Place, button: NodeId) {
-	let items = agents(app)
+	let items = others(agents(app), preferred(app).as_ref())
 		.into_iter()
 		.map(|agent| {
 			let command = agent.command;
@@ -659,7 +668,7 @@ fn list_agents(app: &mut Tern, at: Place, button: NodeId) {
 				})
 		})
 		.collect();
-	menus::toggle_below(app, button, items);
+	app.tabbar.add[at].menu = menus::toggle_below(app, button, items).is_some();
 }
 
 /// Folds every strip.
@@ -728,6 +737,8 @@ fn open_agent(app: &mut Tern, command: String, landing: Landing) {
 
 #[cfg(test)]
 mod tests {
+	use stencil_ui::{InputEvent, Modifiers, Pointer};
+
 	use super::*;
 	use crate::{
 		session::Session,
@@ -769,6 +780,8 @@ mod tests {
 	fn pass(app: &mut Tern, now: f64) {
 		app.ui.update(now);
 		app.ui.run_callbacks();
+		app.ui.begin_layout_batch();
+		app.ui.finish_layout(|_| {});
 		app.drain_deferred();
 		app.render();
 	}
@@ -791,20 +804,115 @@ mod tests {
 		assert_eq!(offered.last(), Some(&Block::Session));
 	}
 
-	/// The side strip takes the whole row + had: a click that comes as it
-	/// opens was meant for +, a later one for the icon it is on.
+	fn node(app: &Tern, block: Block) -> NodeId {
+		let strip = strip(app, Place::List).expect("the strip");
+		let at = buttons(&app.ui, strip).zip(icons());
+		at.into_iter()
+			.find_map(|(node, (_, b))| (b == block).then_some(node))
+			.expect("the block's icon")
+	}
+
+	fn pointer(app: &mut Tern, node: NodeId, press: Option<bool>) {
+		let c = app.ui.rect(node).raw().center();
+		let (x, y, mods, pointer) = (c.x, c.y, Modifiers::default(), Pointer::MOUSE);
+		let button = PointerButton::Primary;
+		app.ui.handle_input(match press {
+			None => InputEvent::PointerMove { x, y, pointer, mods },
+			Some(true) => InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods },
+			Some(false) => InputEvent::PointerUp { x, y, button, pointer, mods },
+		});
+		app.drain_deferred();
+		app.render();
+	}
+
+	/// What shows is what a click opens, however new it is; a press that began
+	/// on + stays +'s.
 	#[test]
-	fn a_click_as_the_side_strip_opens_still_opens_a_new_tab() {
-		let sessions = |app: &Tern| app.session.spaces.len();
+	fn a_click_opens_what_it_was_pressed_on() {
 		let mut app = side_tabs();
-		let (tabs, spaces) = (app.session.tabs.len(), sessions(&app));
+		let tabs = app.session.tabs.len();
+		let add = app.tabbar.add[Place::List].button.expect("the +");
+		pointer(&mut app, add, None);
+		pass(&mut app, 1000.0 + HOVER_MS + 1.0);
+		assert!(open_at(&app, Place::List));
+		pass(&mut app, 1000.0 + HOVER_MS + 50.0);
+		let note = node(&app, Block::Command(Command::NewNote));
+		pointer(&mut app, note, None);
+		pointer(&mut app, note, Some(true));
+		pass(&mut app, 1000.0 + HOVER_MS + 100.0);
+		pointer(&mut app, note, Some(false));
+		assert_eq!(app.session.tabs.len(), tabs + 1);
+		let opened = app.session.focused().expect("the block");
+		assert!(opened.file().is_some(), "the note shows, not a terminal");
+
+		pass(&mut app, 3000.0);
+		pointer(&mut app, add, None);
+		pass(&mut app, 3000.0 + HOVER_MS - 20.0);
+		pointer(&mut app, add, Some(true));
+		pass(&mut app, 3000.0 + HOVER_MS + 100.0);
+		assert!(!open_at(&app, Place::List), "a press holds the strip back");
+		pointer(&mut app, add, Some(false));
+		assert_eq!(app.session.tabs.len(), tabs + 2);
+	}
+
+	/// The list draws again whenever something in it changes: the keys stay on
+	/// the icon they are on.
+	#[test]
+	fn a_draw_leaves_the_keys_on_the_strips_icon() {
+		let mut app = side_tabs();
+		open(&mut app, Place::List, false);
+		let note = node(&app, Block::Command(Command::NewNote));
+		app.ui.focus(note);
+		app.session.new_space(Some("api".into()));
+		let back = app.session.spaces[0].id;
+		app.session.switch_space(back);
+		app.render();
+		assert!(open_at(&app, Place::List));
+		assert_eq!(app.ui.focused(), Some(note));
+	}
+
+	fn agent(command: &str) -> Agent {
+		Agent {
+			name:    command.into(),
+			icon:    Program::named(command).icon(),
+			command: command.into(),
+		}
+	}
+
+	#[test]
+	fn the_menu_lists_every_found_agent_but_the_one_shown() {
+		let commands = |found: &[&str], shown: Option<&str>| {
+			let found = found.iter().map(|c| agent(c)).collect();
+			let shown = shown.map(agent);
+			let rest = others(found, shown.as_ref());
+			rest.into_iter().map(|a| a.command).collect::<Vec<_>>()
+		};
+		assert_eq!(commands(&["claude", "codex"], Some("claude")), ["codex"]);
+		assert_eq!(commands(&["codex"], Some("/opt/bin/mine")), ["codex"]);
+		assert!(commands(&["codex"], Some("codex")).is_empty());
+	}
+
+	/// The strip's own menu keeps it out until it closes; another menu does
+	/// not.
+	#[test]
+	fn only_its_own_menu_holds_a_strip_out() {
+		let mut app = side_tabs();
+		let items = || vec![MenuItem::new("One")];
 		open(&mut app, Place::List, true);
-		choose(&mut app, Place::List, Block::Session);
-		assert_eq!((app.session.tabs.len(), sessions(&app)), (tabs + 1, spaces));
-		pass(&mut app, 2000.0);
+		menus::open_at(&mut app, 600.0, 300.0, items());
+		exit(&mut app, Place::List);
+		pass(&mut app, 1000.0 + LEAVE_MS + 1.0);
+		assert!(!open_at(&app, Place::List));
+
 		open(&mut app, Place::List, true);
-		pass(&mut app, 2000.0 + FRESH_MS + 1.0);
-		choose(&mut app, Place::List, Block::Session);
-		assert_eq!(sessions(&app), spaces + 1);
+		let more = node(&app, Block::Agents);
+		app.tabbar.add[Place::List].menu = menus::toggle_below(&mut app, more, items()).is_some();
+		exit(&mut app, Place::List);
+		pass(&mut app, 3000.0);
+		assert!(open_at(&app, Place::List));
+		menus::close(&mut app);
+		pass(&mut app, 3010.0);
+		pass(&mut app, 3010.0 + LEAVE_MS + 1.0);
+		assert!(!open_at(&app, Place::List));
 	}
 }

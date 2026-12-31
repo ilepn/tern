@@ -13,7 +13,7 @@ tab new
 session new "api"
 session switch "Default"
 wait 500
-click ".g-sp-cur > .tn-vt-add .tn-vt-new" right
+click ".g-sp-cur .tn-vt-add:not(.between) .tn-vt-new" right
 wait 700
 shot side-tab-new
 move 700 500

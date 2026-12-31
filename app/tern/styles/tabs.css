@@ -134,44 +134,32 @@
 	}
 	/* the New tab buttons under and between the rows (tabgap.rs), with the tab bar's block strip (layouts.css
    .tb-blocks) in the rows' own shape: the box is a quiet row whose + stands in the icons' column, and opened, a
-   well the icons wrap in. Its height, and the gap the rows below leave, come from tabgap.rs */
-	.tn-vt .nav-group {
-		position: relative;
-	}
-	#sidebar .tn-vt .nav-row.gap-at {
-		margin-top: var(--gap, 0px);
-		transition:
-			margin-top 0.3s var(--out),
-			background-color 0.15s var(--ease),
-			color 0.15s var(--ease);
-	}
+   well the icons wrap in, as high as they need (--h, tabgap.rs) */
 	.tn-vt-add {
+		--rest: 30px;
+		--lead: 0px;
 		position: relative;
 		flex: none;
-		height: var(--h, 30px);
-		border-radius: 8px;
+		height: calc(var(--lead) + var(--h, var(--rest)));
 		overflow: hidden;
-		transition:
-			height 0.3s var(--out),
-			opacity 0.15s var(--ease),
-			background-color 0.15s var(--ease),
-			box-shadow 0.15s var(--ease);
-		&.away {
-			display: none;
-		}
-		.nav-group.collapsed > & {
-			height: 0;
-			opacity: 0;
-			pointer-events: none;
-		}
+		transition: height 0.3s var(--out);
+		/* between two rows it also takes the pointer that opened it: 4px over the row above, past the rows' own gap */
 		&.between {
-			position: absolute;
-			left: 0;
-			right: 0;
-			top: var(--top, 0px);
-			height: var(--h, 0px);
+			--rest: 20px;
+			--lead: 4px;
+			margin-top: calc(-1px - var(--lead));
 		}
-		&.open {
+		/* the well */
+		&::before {
+			content: '';
+			position: absolute;
+			inset: var(--lead) 0 0;
+			border-radius: 8px;
+			transition:
+				background-color 0.15s var(--ease),
+				box-shadow 0.15s var(--ease);
+		}
+		&.open::before {
 			background: var(--fill-2);
 			box-shadow: inset 0 0 0 1px var(--l2);
 		}
@@ -202,6 +190,7 @@
 		/* between two rows, a hairline carries the + across */
 		&.between .tn-vt-new {
 			gap: 9px;
+			padding-top: var(--lead);
 			&::after {
 				content: '';
 				flex: 1;
@@ -213,7 +202,7 @@
 			}
 		}
 		&.open .tn-vt-new {
-			inset: 2px auto auto 2px;
+			inset: calc(var(--lead) + 2px) auto auto 2px;
 			width: 28px;
 			height: 28px;
 			padding: 0;
@@ -233,10 +222,9 @@
 		}
 		.vt-blocks {
 			position: absolute;
-			inset: 2px;
+			inset: calc(var(--lead) + 2px) 2px auto;
 			display: flex;
 			flex-wrap: wrap;
-			align-content: flex-start;
 			opacity: 0;
 			pointer-events: none;
 			transition: opacity 0.12s var(--ease);
@@ -309,6 +297,17 @@
 					}
 				}
 			}
+		}
+	}
+	/* the boxes without a place in the list: a gap opens from nothing */
+	.tn-vt-hold {
+		position: absolute;
+		height: 0;
+		overflow: hidden;
+		visibility: hidden;
+		.tn-vt-add {
+			height: 0;
+			transition: none;
 		}
 	}
 	@keyframes vtLeadIn {

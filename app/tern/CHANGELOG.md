@@ -432,6 +432,8 @@ versions (`src/changelog.rs`).
 
 #### Tabs
 
+- **New tabs in the side list**: the + under a session's tabs opens a new tab, and resting the pointer between two tabs opens a gap with a + that puts one right there
+- The New tab button's strip offers your agent, with the others Tern found beside it, and a new session
 - **Group side tabs** by session, git remote, directory or status, and sort each group by status or name (Settings › Appearance)
 
 #### Plugins

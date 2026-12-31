@@ -127,11 +127,21 @@ pub enum Landing {
 	Beside,
 	/// In a tab of its own, after the last tab (as the tab bar's + adds them).
 	Tab,
+	/// In a tab of its own, right before this tab of the current session (as
+	/// the + between two side tabs adds them); after the last tab if it went.
+	Before(u64),
 	/// On this side of the focused pane, half and half.
 	Edge(Dir),
 	/// Over the focused pane: a picture in picture, or, a block on a
 	/// Workplane having focus, a tile off its sheet ([`Session::open_pip`]).
 	Over,
+}
+
+impl Landing {
+	/// Whether it is a tab of its own.
+	pub const fn is_tab(self) -> bool {
+		matches!(self, Self::Tab | Self::Before(_))
+	}
 }
 
 /// Whether a launched command participates in agent detection.
@@ -2413,7 +2423,7 @@ impl Session {
 
 	/// Adds tab `id` to space `space` with pane `pane` alone in it, right
 	/// after the active tab when that one is in `space` (else, or when
-	/// [`Self::landing`] is [`Landing::Tab`], after every tab), and makes it
+	/// [`Self::landing`] is a tab of its own, where that says), and makes it
 	/// active.
 	fn add_tab(&mut self, id: u64, space: u64, pane: u64) {
 		tracing::debug!(id, space, pane, "tab created");
@@ -2421,10 +2431,18 @@ impl Session {
 			.plugin
 			.events
 			.push(crate::plugins::Event::TabCreated { tab: id });
-		let at = self
-			.tab()
-			.filter(|t| t.space == space && self.nav.landing != Landing::Tab)
-			.map_or(self.tabs.len(), |_| self.nav.active + 1);
+		let at = match self.nav.landing {
+			Landing::Before(next) => self
+				.tabs
+				.iter()
+				.position(|t| t.id == next && t.space == space),
+			Landing::Tab => None,
+			_ => self
+				.tab()
+				.filter(|t| t.space == space)
+				.map(|_| self.nav.active + 1),
+		}
+		.unwrap_or(self.tabs.len());
 		self.tabs.insert(at, Tab::alone(id, space, pane));
 		self.nav.active = at;
 	}
@@ -2712,9 +2730,7 @@ impl Session {
 			.filter(|&f| !self.indivisible(self.leaf_under(f)));
 		// The block joins the active tab unless it opens a tab of its own.
 		let into = focus
-			.filter(|_| {
-				!matches!(placement, AgentPlacement::NewTab) && self.nav.landing != Landing::Tab
-			})
+			.filter(|_| !matches!(placement, AgentPlacement::NewTab) && !self.nav.landing.is_tab())
 			.map(|_| self.nav.active);
 		let pane = self.add_pane_on(self.space, cwd, command, LaunchRole::Auto, None, into);
 		match placement {
@@ -2830,7 +2846,7 @@ impl Session {
 		let id = self.id();
 		// Beside a PiP or the glimpse means beside the leaf under it.
 		let focus = focus
-			.filter(|_| landing != Landing::Tab && !self.indivisible(pane))
+			.filter(|_| !landing.is_tab() && !self.indivisible(pane))
 			.map(|f| self.leaf_under(f))
 			.filter(|&leaf| !self.indivisible(leaf));
 		if let Some(focus) = focus {
@@ -2838,7 +2854,9 @@ impl Session {
 			if let Some(tab) = self.tab_mut() {
 				match landing {
 					Landing::Edge(dir) => tab.root.insert(focus, pane, id, dir),
-					Landing::Beside | Landing::Tab | Landing::Over => tab.root.place(at, pane, id),
+					Landing::Beside | Landing::Tab | Landing::Before(_) | Landing::Over => {
+						tab.root.place(at, pane, id)
+					},
 				};
 				tab.focus = pane;
 				tab.zoomed = false;

@@ -95,7 +95,7 @@ use super::{
 	reactive::{self, Change, Phase, Reaction},
 	tabbar,
 	tabdrag::{self, List},
-	tabrow,
+	tabgap, tabrow,
 };
 
 /// Exists while the list consumes vertical wheels for tab navigation.
@@ -140,7 +140,7 @@ const TRAVEL_MS: f64 = 460.0;
 const STAGGER_MS: f64 = 16.0;
 /// How long rows and heads take to slide to their new places when the list
 /// changes (ms).
-const SETTLE_MS: f64 = 300.0;
+pub const SETTLE_MS: f64 = 300.0;
 /// How long a row that goes takes to fade out (ms).
 const FADE_OUT_MS: f64 = 90.0;
 /// How long a row that comes takes to fade in (ms).
@@ -228,18 +228,20 @@ struct Group {
 #[derive(Default)]
 pub struct Vtabs {
 	/// The list owns keyboard navigation, drag and row reconciliation.
-	list:  NodeId,
+	list:           NodeId,
 	/// Holds the filter row and, above it, the Restart to update and Send to
 	/// cloud buttons.
-	foot:  NodeId,
+	foot:           NodeId,
 	/// The field's kit handle supplies value, focus and clear.
-	field: Option<FieldHandle>,
+	field:          Option<FieldHandle>,
 	/// Where each tab is listed, while the list derives it.
-	shown: HashMap<u64, Listed>,
+	shown:          HashMap<u64, Listed>,
 	/// What `shown` is arranged by.
-	by:    (TabGrouping, TabSorting),
+	by:             (TabGrouping, TabSorting),
 	/// Lists the tabs again once a waiting change may show.
-	timer: Option<TimerId>,
+	timer:          Option<TimerId>,
+	/// The New tab buttons under and between the rows.
+	pub(super) gap: tabgap::TabGap,
 }
 
 /// What a row goes by, which takes on a change once it held for [`HOLD_MS`].
@@ -361,6 +363,7 @@ pub fn mount_list(app: &mut Tern, side: NodeId) {
 		});
 	}
 	app.vtabs.list = list;
+	tabgap::mount(app);
 }
 
 /// Something that held rows where they were went (the pointer, the focus, a
@@ -697,6 +700,12 @@ pub fn row(app: &Tern, tab: u64) -> Option<NodeId> {
 	rows(app).find_map(|(id, node)| (id == tab).then_some(node))
 }
 
+/// Whether the filter leaves tabs out.
+pub fn filtered(app: &Tern) -> bool {
+	let field = app.vtabs.field.expect("mounted tab filter");
+	!app.ui.input_value(field.input).trim().is_empty()
+}
+
 /// Whether the vertical list shows: vertical tabs, but never under the phone
 /// shell, whose tabs run along its bottom bar.
 pub fn vertical(app: &Tern) -> bool {
@@ -966,13 +975,19 @@ fn sync(app: &mut Tern) {
 	// Geometry reads are for motion, not for deciding what to patch. No
 	// synchronous layout on a title, focus or output update in place.
 	let moving = was_vertical
-		&& (!mounted(&app.ui, list)
-			.map(|(key, h)| (key, h.collapsed(&app.ui), group_rows(&app.ui, h).count()))
-			.eq(groups.iter().map(|g| (&g.key, g.folded, g.rows.len())))
+		&& (tabgap::moves(app)
+			|| !mounted(&app.ui, list)
+				.map(|(key, h)| (key, h.collapsed(&app.ui), group_rows(&app.ui, h).count()))
+				.eq(groups.iter().map(|g| (&g.key, g.folded, g.rows.len())))
 			|| !rows(app)
 				.map(|(id, _)| id)
 				.eq(groups.iter().flat_map(|g| g.rows.iter().map(|r| r.tab)))
-			|| app.ui.children(list).len()
+			|| app
+				.ui
+				.children(list)
+				.iter()
+				.filter(|&&n| !app.ui.has_class(n, "tn-vt-add"))
+				.count()
 				!= heads.len() + groups.len() + usize::from(empty.is_some()));
 	let was = moving.then(|| {
 		// Where each part shows, off its place where a drag that just
@@ -987,7 +1002,11 @@ fn sync(app: &mut Tern) {
 		lift(app, &groups, &was);
 		was
 	});
+	if moving || !was_vertical {
+		tabgap::park(app);
+	}
 	render(&mut app.ui, list, &heads, &groups, empty.as_deref());
+	tabgap::home(app);
 	let items = list_items(&app.ui, list);
 	let active_row = active
 		.and_then(|id| row(app, id))
@@ -1041,6 +1060,8 @@ fn sync(app: &mut Tern) {
 enum Part {
 	Row(u64),
 	Head(GroupKey),
+	/// The + under a session's rows.
+	Add(u64),
 }
 
 fn parts(app: &Tern) -> Vec<(Part, NodeId)> {
@@ -1049,6 +1070,7 @@ fn parts(app: &Tern) -> Vec<(Part, NodeId)> {
 			std::iter::once((Part::Head(key.clone()), group.head))
 				.chain(group_rows(&app.ui, group).map(|(id, node)| (Part::Row(id), node)))
 		})
+		.chain(tabgap::shown(app).map(|(space, node)| (Part::Add(space), node)))
 		.collect()
 }
 
@@ -1328,8 +1350,18 @@ fn list_items(ui: &Document, list: NodeId) -> Vec<NodeId> {
 		if ui.has_class(n, "nav-row")
 			|| ui.has_class(n, "nav-head")
 			|| ui.has_class(n, "tn-vt-host-name")
+			|| ui.has_class(n, "tn-vt-new")
 		{
 			out.push(n);
+			continue;
+		}
+		// The + between two rows is the pointer's; the one under them goes
+		// with its group.
+		if ui.has_class(n, "tn-vt-add")
+			&& (ui.has_class(n, "away")
+				|| ui.has_class(n, "between")
+				|| ui.parent(n).is_some_and(|g| ui.has_class(g, "collapsed")))
+		{
 			continue;
 		}
 		// A folded group's rows are not shown.

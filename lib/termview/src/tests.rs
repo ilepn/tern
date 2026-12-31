@@ -1588,6 +1588,29 @@ fn windows_right_click_copy_or_paste_mode_copies_and_clears_a_selection() {
 	right_click(&mut doc, blank, false);
 	assert_eq!(sent.lock().as_slice(), b"\x1b[<2;3;3M");
 	assert!(actions.borrow().is_empty());
+	// So for a double and a triple click, as the pointer makes them.
+	for clicks in [2, 3] {
+		let (button, pointer) = (PointerButton::Primary, stencil_ui::Pointer::MOUSE);
+		let (x, y, mods) = (blank.x, blank.y, Modifiers::default());
+		for clicks in 1..=clicks {
+			doc.handle_input(stencil_ui::InputEvent::PointerDown {
+				x,
+				y,
+				button,
+				clicks,
+				pointer,
+				mods,
+			});
+			doc.handle_input(stencil_ui::InputEvent::PointerUp { x, y, button, pointer, mods });
+			doc.drain_work();
+		}
+		sent.lock().clear();
+		right_click(&mut doc, blank, false);
+		assert_eq!(sent.lock().as_slice(), b"\x1b[99;9u", "after {clicks} clicks");
+		sent.lock().clear();
+		right_click(&mut doc, blank, false);
+		assert_eq!(sent.lock().as_slice(), b"\x1b[<2;3;3M", "once after {clicks} clicks");
+	}
 	drag(&term);
 	assert!(term.borrow_mut().request_copy(), "Ctrl+C copied it");
 	sent.lock().clear();

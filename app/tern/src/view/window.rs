@@ -2079,12 +2079,10 @@ impl Doc for Tern {
 		if super::screen::locked_event(self, event) {
 			return true;
 		}
-		if let Event::PointerDown { pos, button, .. } = event {
+		if let Event::PointerDown { pos, button, mods, .. } = event {
 			self.input.pressed_at = Some(*pos);
-			// A right-click may ask the program to copy: which one runs now
-			// decides, though nothing the last publish watched changed.
 			if *button == stencil_platform::PointerButton::Secondary {
-				super::keys::publish(self);
+				super::keys::right_clicking(self, *mods);
 			}
 		}
 		// An editing command (a dictation app's ⌘V) is for what had the keys

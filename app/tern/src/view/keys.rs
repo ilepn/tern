@@ -1356,7 +1356,9 @@ pub(super) fn publish(app: &mut Tern) {
 					.is_some_and(|(term, views)| views.pages(&app.ui, term))
 		});
 		let asks_copy = app.session.settings.right_click == crate::settings::RightClick::CopyOrPaste
-			&& app.session.pane(id).is_some_and(asks_copy);
+			&& app.session.pane(id).is_some_and(|p| {
+				p.alive() && !p.hibernated && crate::program::Program::copies_when_asked(p)
+			});
 		let hold = super::composer::hold(app, id);
 		panes.insert(id, PaneKeys { pages, asks_copy, hold });
 	}
@@ -2176,14 +2178,26 @@ pub(super) fn copy_or_forward(app: &mut Tern, id: u64) -> bool {
 	}
 	app.session
 		.pane_mut(id)
-		.filter(|p| asks_copy(p))
+		.filter(|p| p.alive() && !p.hibernated && !crate::program::Program::blocks_copy_forwarding(p))
 		.and_then(|p| p.term.as_mut())
 		.is_some_and(stencil_term::Terminal::request_copy)
 }
 
-/// Whether `pane`'s program may be asked to copy its own selection.
-fn asks_copy(pane: &crate::session::Pane) -> bool {
-	pane.alive() && !pane.hibernated && !crate::program::Program::blocks_copy_forwarding(pane)
+/// Publishes anew ahead of a right-click that may ask a program to copy
+/// (`TermPolicy::asks_copy`): the program that runs now decides, though
+/// nothing the last publish watched changed.
+pub(super) fn right_clicking(app: &mut Tern, mods: Modifiers) {
+	let settings = &app.session.settings;
+	if mods == Modifiers::default()
+		&& settings.right_click == crate::settings::RightClick::CopyOrPaste
+		&& settings.keyboard() == Keyboard::Windows
+		&& app.session.panes.iter().any(|p| {
+			p.term
+				.as_ref()
+				.is_some_and(stencil_term::Terminal::may_select)
+		}) {
+		publish(app);
+	}
 }
 
 /// Copies pane `id`'s selection; the grid flashes it and raises its
@@ -3501,8 +3515,39 @@ mod tests {
 			set_program(&mut app, Some(line), b"");
 			type_key(&mut app, &shortcut);
 			assert_eq!(written.lock().as_slice(), b"\x1b[99;9u", "{line} must receive Super+C");
+		}
+
+		// A right-click asks only the program known to copy, by the command the
+		// shell runs.
+		for line in [
+			"claude",
+			"claude --add-dir /src/code",
+			"claude nvim",
+			"/home/me/.local/bin/claude -c",
+			"claude.exe",
+			"wsl claude",
+			"wsl.exe -d Fedora --exec /home/me/bin/claude --resume git",
+		] {
+			set_program(&mut app, Some(line), b"");
 			assert!(right_click_asks(&mut app), "{line} may be asked by a right-click");
 		}
+		for line in [
+			"python -c 'import os; os.execlp(\"nvim\", \"nvim\")'",
+			"python wrapper.py claude",
+			"nvim CLAUDE.md",
+			"wsl nvim claude",
+			"wsl -d claude nvim",
+			"claude --version && nvim",
+			"claude -p list | nvim -",
+			"ssh box claude",
+			"codex",
+			"pi",
+		] {
+			set_program(&mut app, Some(line), b"\x1b]2;\xe2\x9c\xb3 Claude Code\x07");
+			assert!(!right_click_asks(&mut app), "{line} must get the click");
+		}
+		set_program(&mut app, None, b"");
+		assert!(!right_click_asks(&mut app), "a title alone names no program");
 
 		for line in [
 			"nvim",
@@ -3517,7 +3562,6 @@ mod tests {
 			set_program(&mut app, Some(line), b"\x1b[?1049l\x1b[?1049h\x1b[?1002h\x1b[=1u");
 			type_key(&mut app, &shortcut);
 			assert!(written.lock().is_empty(), "{line} must not receive Super+C");
-			assert!(!right_click_asks(&mut app), "nor by a right-click");
 		}
 		set_program(&mut app, Some("pi"), b"\x1b[?1002l");
 		type_key(&mut app, &shortcut);

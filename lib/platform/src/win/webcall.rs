@@ -95,7 +95,11 @@ use windows::{
 	core::{BOOL, HSTRING, Interface, PWSTR},
 };
 
-use super::{webfile::Scope, webview::report, window::Shared};
+use super::{
+	webfile::Scope,
+	webview::{Drawing, report},
+	window::Shared,
+};
 use crate::{
 	DRect, DialogKind, DownloadState, ImageEncoding, Modifiers, PointerAction, PointerButton, Rect,
 	WebAnswer, WebCall, WebCookie, WebEdit, WebInput, WebPageEvent, WebScript, WebViewEvent,
@@ -1179,7 +1183,9 @@ impl Inner {
 				params["quality"] = json!(quality.clamp(1, 100));
 			}
 			let later = Rc::downgrade(&this);
+			let drawing = Drawing::new(&this.shared, this.id);
 			cdp(&page, "Page.captureScreenshot", &params, move |answer| {
+				drop(drawing);
 				if let Some(this) = later.upgrade() {
 					this.answer(call, answer.and_then(|a| image(&a, format)));
 				}
